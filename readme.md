@@ -11,17 +11,24 @@ once per file.
 
 - Rust (stable) with cargo, to build.
 - The converter `sacd_extract.exe` (Windows) or `sacd_extract` (Linux/macOS),
-  downloaded separately from the SACD-Ripper releases. Put it in the same folder
-  as the built program. The footer shows "Converter ready" when it is found;
+  downloaded separately from the SACD-Ripper releases page
+  (https://github.com/sacd-ripper/sacd-ripper/releases). Put it in the same
+  folder as the built program.
+- On Linux and macOS, make both files executable once:
+  `chmod +x sacd_extract iso2dsd-gui`. The footer shows "Converter ready" when it is found;
   the check runs again when the window regains focus and at the start of a
   conversion.
 
 ## Build and run
 
 ```
+cd app
 cargo build --release
 cargo test
 ```
+
+The program is named `iso2dsd-gui` (`iso2dsd-gui.exe` on Windows). It is written
+to `app/target/release/`, or to `CARGO_TARGET_DIR` if that is set.
 
 Build output is kept outside this synced folder. Set this once, then open a new
 terminal (see `app/.cargo/config.toml`):
@@ -29,6 +36,9 @@ terminal (see `app/.cargo/config.toml`):
 ```
 setx CARGO_TARGET_DIR "%LOCALAPPDATA%\iso2dsd\target"
 ```
+
+On Linux and macOS, use `export CARGO_TARGET_DIR=$HOME/.cache/iso2dsd/target`
+in your shell instead.
 
 Run the built program from the folder that holds `sacd_extract`.
 

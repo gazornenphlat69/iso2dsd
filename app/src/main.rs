@@ -87,7 +87,7 @@ impl App {
             rx: None,
             help: None,
             notice: None,
-            converter_found: app_dir().join(program_name()).exists(),
+            converter_found: converter_present(),
             was_focused: true,
             frames: 0,
             shot,
@@ -103,7 +103,7 @@ impl App {
     /// Re-reads whether the converter is next to the program. The footer
     /// shows this, and it was only checked at launch before.
     fn refresh_converter(&mut self) {
-        self.converter_found = app_dir().join(program_name()).exists();
+        self.converter_found = converter_present();
     }
 
     fn add_files(&mut self, paths: Vec<PathBuf>) {
@@ -250,6 +250,12 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!busy, egui::Button::new("Help")).clicked() {
                         self.start_help();
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Reset settings"))
+                        .clicked()
+                    {
+                        self.s = Settings::default();
                     }
                     if ui.button("Check for Updates").clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(UPDATE_PAGE));
@@ -437,6 +443,19 @@ impl App {
         );
     }
 
+    fn save_log(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("iso2dsd-log.txt")
+            .add_filter("Text", &["txt"])
+            .save_file()
+        else {
+            return;
+        };
+        if let Err(e) = std::fs::write(&path, self.log.lines.join("\n")) {
+            self.notice = Some(("Could not save the log".into(), e.to_string()));
+        }
+    }
+
     fn draw_log(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -444,6 +463,15 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Clear").clicked() {
                         self.log.clear();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.log.lines.is_empty(),
+                            egui::Button::new("Save").small(),
+                        )
+                        .clicked()
+                    {
+                        self.save_log();
                     }
                 });
             });
@@ -585,19 +613,20 @@ impl App {
                 image::ColorType::Rgba8,
             );
             match saved {
-                Ok(()) => {
-                    println!("saved {}", path.display());
-                    std::process::exit(0);
-                }
+                Ok(()) => println!("saved {}", path.display()),
                 Err(e) => {
                     eprintln!("could not save {}: {e}", path.display());
-                    std::process::exit(1);
+                    SHOT_EXIT.store(1, std::sync::atomic::Ordering::SeqCst);
                 }
             }
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
         }
         if self.frames > SCREENSHOT_AFTER_FRAMES + 600 {
             eprintln!("no picture arrived from the window");
-            std::process::exit(1);
+            SHOT_EXIT.store(1, std::sync::atomic::Ordering::SeqCst);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
         }
         ctx.request_repaint();
     }
@@ -640,6 +669,9 @@ impl eframe::App for App {
     }
 }
 
+/// Exit code for --screenshot runs, set before the window closes.
+static SHOT_EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let shot = args
@@ -647,6 +679,18 @@ fn main() -> eframe::Result<()> {
         .position(|a| a == "--screenshot")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
+    if let Some(path) = &shot {
+        let ok_name = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+        if !ok_name || path.is_dir() {
+            eprintln!(
+                "--screenshot needs a .png file name, not a folder: {}",
+                path.display()
+            );
+            std::process::exit(2);
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([850.0, 650.0])
@@ -654,11 +698,16 @@ fn main() -> eframe::Result<()> {
             .with_title("ISO2DSD"),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "ISO2DSD",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, shot)))),
-    )
+    );
+    let code = SHOT_EXIT.load(std::sync::atomic::Ordering::SeqCst);
+    if code != 0 {
+        std::process::exit(code);
+    }
+    result
 }
 
 fn apply_style(ctx: &egui::Context) {
@@ -716,11 +765,12 @@ fn keep_digits(s: &mut String, max: usize) {
     s.truncate(max);
 }
 
-/// The address the server input uses: four parts clamped to 0..=255, and the port if one is given.
+/// The address the server input uses: four parts, and the port if one is given.
+/// Check it with `server_address_error` first; parts are not clamped here.
 fn server_address(octets: &[String; 4], port: &str) -> String {
     let ip = octets
         .iter()
-        .map(|o| o.parse::<u32>().unwrap_or(0).min(255).to_string())
+        .map(|o| o.parse::<u32>().unwrap_or(0).to_string())
         .collect::<Vec<_>>()
         .join(".");
     if port.is_empty() {
@@ -735,10 +785,15 @@ fn server_address(octets: &[String; 4], port: &str) -> String {
 /// five digits (up to 99999) while a port only goes to 65535. An empty port is
 /// allowed: it is left off the address.
 fn server_address_error(octets: &[String; 4], port: &str) -> Option<String> {
-    if octets
-        .iter()
-        .all(|o| o.parse::<u32>().unwrap_or(0) == 0)
-    {
+    // An empty or out-of-range part is refused, not quietly changed to another address.
+    let mut values = [0u32; 4];
+    for (value, octet) in values.iter_mut().zip(octets) {
+        match octet.parse::<u32>() {
+            Ok(v) if v <= 255 => *value = v,
+            _ => return Some("Each part of the address must be a number from 0 to 255.".into()),
+        }
+    }
+    if values.iter().all(|&v| v == 0) {
         return Some(
             "The server address is still 0.0.0.0. Enter your player's address first.".into(),
         );
@@ -765,13 +820,22 @@ fn space_shortfall(files: &[PathBuf]) -> Option<String> {
         }
     }
     for (dir, need) in needed {
-        if let Ok(free) = fs2::available_space(&dir) {
-            if free < need {
+        // Ten per cent extra, since DST-to-DSD and multi-channel output can be larger.
+        let need = need + need / 10;
+        match fs2::available_space(&dir) {
+            Ok(free) if free < need => {
                 return Some(format!(
                     "{} needs about {} free for the output, but only {} is available.",
                     dir.display(),
                     gigabytes(need),
                     gigabytes(free)
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Some(format!(
+                    "Could not check the free space in {} ({e}). The conversion was not started.",
+                    dir.display()
                 ));
             }
         }
@@ -824,7 +888,11 @@ fn collect_existing(dir: &Path, root: &Path, stem: &str, found: &mut Vec<String>
             .unwrap_or_else(|_| path.clone())
             .to_string_lossy()
             .into_owned();
-        if !is_iso(&path) && name.starts_with(stem) && path.is_file() && !found.contains(&rel) {
+        if is_converter_output(&path)
+            && name.starts_with(stem)
+            && path.is_file()
+            && !found.contains(&rel)
+        {
             found.push(rel);
         }
     }
@@ -832,6 +900,32 @@ fn collect_existing(dir: &Path, root: &Path, stem: &str, found: &mut Vec<String>
 
 fn is_iso(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+}
+
+/// The file types the converter writes. Other files (notes, pictures) are not
+/// overwritten, so they should not trigger the warning.
+fn is_converter_output(p: &Path) -> bool {
+    p.extension().is_some_and(|e| {
+        ["dsf", "dff", "cue"]
+            .iter()
+            .any(|ext| e.eq_ignore_ascii_case(ext))
+    })
+}
+
+/// True when the converter is next to the program and can be run. On Unix the
+/// file must also have an execute bit set.
+fn converter_present() -> bool {
+    let path = app_dir().join(program_name());
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 /// The folder this program runs from; the converter is looked for here.
@@ -847,12 +941,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_address_clamps_parts_and_adds_the_port() {
-        let octets = ["999".to_string(), "0".into(), "0".into(), "1".into()];
-        assert_eq!(server_address(&octets, ""), "255.0.0.1");
-        assert_eq!(server_address(&octets, "2002"), "255.0.0.1:2002");
-        let empty: [String; 4] = std::array::from_fn(|_| String::new());
-        assert_eq!(server_address(&empty, "9"), "0.0.0.0:9");
+    fn server_address_formats_parts_and_adds_the_port() {
+        let octets = ["192".to_string(), "0".into(), "0".into(), "1".into()];
+        assert_eq!(server_address(&octets, ""), "192.0.0.1");
+        assert_eq!(server_address(&octets, "2002"), "192.0.0.1:2002");
+    }
+
+    #[test]
+    fn server_address_error_refuses_out_of_range_or_empty_parts() {
+        let big = ["999".to_string(), "0".into(), "0".into(), "1".into()];
+        assert!(server_address_error(&big, "2002").is_some());
+        let short = ["192".to_string(), "168".into(), "1".into(), "".into()];
+        assert!(server_address_error(&short, "2002").is_some());
     }
 
     #[test]
@@ -876,8 +976,18 @@ mod tests {
     }
 
     #[test]
+    fn only_converter_file_types_count_as_outputs() {
+        assert!(is_converter_output(Path::new("disc.dsf")));
+        assert!(is_converter_output(Path::new("disc.DFF")));
+        assert!(is_converter_output(Path::new("disc.cue")));
+        assert!(!is_converter_output(Path::new("disc-notes.txt")));
+        assert!(!is_converter_output(Path::new("disc.jpg")));
+    }
+
+    #[test]
     fn existing_outputs_sees_subfolders() {
-        let dir = std::env::temp_dir().join(format!("iso2dsd-test-existing-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("iso2dsd-test-existing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
         let iso = dir.join("disc.iso");
@@ -899,4 +1009,3 @@ mod tests {
         assert!(!is_iso(Path::new("notes.iso.txt")));
     }
 }
-

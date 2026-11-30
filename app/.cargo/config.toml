@@ -8,3 +8,7 @@
 #   setx CARGO_TARGET_DIR "%LOCALAPPDATA%\iso2dsd\target"
 #
 # Open a new terminal after setx. Then `cargo build` writes there.
+#
+# On Linux and macOS, use this instead (in your shell profile):
+#
+#   export CARGO_TARGET_DIR="$HOME/.cache/iso2dsd/target"
