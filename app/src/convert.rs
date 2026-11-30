@@ -248,15 +248,28 @@ fn parse_progress(text: &str) -> Option<f32> {
     if !(text.contains("Completed:") || text.contains("Processing")) {
         return None;
     }
-    let numbers: Vec<f64> = text
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    let value = if text.contains('%') {
-        *numbers.first()? / 100.0
+    let value = if let Some(pct_at) = text.find('%') {
+        // The number right before the percent sign, e.g. "45" in "Processing 10 of 100, 45%".
+        let head = text[..pct_at].trim_end();
+        let start = head
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !c.is_ascii_digit())
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        head[start..].parse::<f64>().ok()? / 100.0
     } else {
-        let (done, total) = (*numbers.first()?, *numbers.get(1)?);
+        // The count form, "Processing n of m".
+        let rest = text.split("Processing").nth(1)?;
+        let mut words = rest.split_whitespace();
+        let done: f64 = words.next()?.parse().ok()?;
+        if words.next()? != "of" {
+            return None;
+        }
+        let total: f64 = words
+            .next()?
+            .trim_end_matches(|c: char| !c.is_ascii_digit())
+            .parse()
+            .ok()?;
         if total <= 0.0 {
             return None;
         }
@@ -293,19 +306,61 @@ pub fn run_jobs(program_dir: PathBuf, jobs: Vec<Job>, stop: Stop, tx: Sender<Msg
     let _ = tx.send(Msg::Done);
 }
 
+/// How long the converter gets to print its help text before it is stopped.
+const HELP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Runs the converter with -? and sends its help text.
 pub fn run_help(dir: PathBuf, tx: Sender<Msg>) {
-    let mut cmd = Command::new(dir.join(program_name()));
-    let text = match hide_console(cmd.arg("-?").current_dir(&dir).stdin(Stdio::null())).output() {
-        Ok(out) => format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        Err(e) => format!("Could not start the converter: {e}"),
-    };
+    let text = help_text(&dir);
     let _ = tx.send(Msg::Help(text));
     let _ = tx.send(Msg::Done);
+}
+
+fn help_text(dir: &Path) -> String {
+    let mut cmd = Command::new(dir.join(program_name()));
+    cmd.arg("-?")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    new_process_group(&mut cmd);
+    let mut child = match hide_console(&mut cmd).spawn() {
+        Ok(child) => child,
+        Err(e) => return format!("Could not start the converter: {e}"),
+    };
+    let out = child.stdout.take().expect("stdout is piped");
+    let err = child.stderr.take().expect("stderr is piped");
+    let out_reader = thread::spawn(move || read_all(out));
+    let err_reader = thread::spawn(move || read_all(err));
+    let deadline = std::time::Instant::now() + HELP_TIMEOUT;
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                kill_tree(&mut child);
+                let _ = child.wait();
+                break true;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(_) => break false,
+        }
+    };
+    let out_text = out_reader.join().unwrap_or_default();
+    let err_text = err_reader.join().unwrap_or_default();
+    if timed_out {
+        format!(
+            "The converter did not answer within {} seconds and was stopped.",
+            HELP_TIMEOUT.as_secs()
+        )
+    } else {
+        format!("{out_text}{err_text}")
+    }
+}
+
+fn read_all<R: Read>(mut reader: R) -> String {
+    let mut buf = Vec::new();
+    let _ = reader.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn run_one(program_dir: &Path, job: &Job, stop: &Stop, tx: &Sender<Msg>) -> io::Result<()> {
@@ -320,7 +375,10 @@ fn run_one(program_dir: &Path, job: &Job, stop: &Stop, tx: &Sender<Msg>) -> io::
     let mut child = hide_console(&mut cmd).spawn()?;
     let out = child.stdout.take().expect("stdout is piped");
     let err = child.stderr.take().expect("stderr is piped");
-    let readers: [JoinHandle<()>; 2] = [pump_thread(out, tx.clone()), pump_thread(err, tx.clone())];
+    let readers: [JoinHandle<()>; 2] = [
+        pump_thread(out, tx.clone(), ""),
+        pump_thread(err, tx.clone(), "[error output] "),
+    ];
     // A Stop that arrived before the child was stored must still take effect.
     if stop.is_set() {
         kill_tree(&mut child);
@@ -335,7 +393,7 @@ fn run_one(program_dir: &Path, job: &Job, stop: &Stop, tx: &Sender<Msg>) -> io::
             let _ = tx.send(Msg::Output(format!("The converter stopped with {s}")));
         }
     }
-    report_new_files(&job.work_dir, &before, tx);
+    report_new_files(&job.work_dir, &before, status, tx);
     Ok(())
 }
 
@@ -396,7 +454,7 @@ fn collect_files(dir: &Path, root: &Path, files: &mut Snapshot) {
 
 /// Lists files that were added or changed in `dir` while the job ran,
 /// including files in subfolders.
-fn report_new_files(dir: &Path, before: &Snapshot, tx: &Sender<Msg>) {
+fn report_new_files(dir: &Path, before: &Snapshot, status: Option<ExitStatus>, tx: &Sender<Msg>) {
     let after = snapshot(dir);
     let written: Vec<(String, u64)> = after
         .iter()
@@ -404,8 +462,12 @@ fn report_new_files(dir: &Path, before: &Snapshot, tx: &Sender<Msg>) {
         .map(|(name, (_, len))| (name.to_string_lossy().into_owned(), *len))
         .collect();
     if written.is_empty() {
+        let how = match status {
+            Some(s) => format!("The converter exited with {s}."),
+            None => "The converter's exit status is not known.".to_string(),
+        };
         let _ = tx.send(Msg::Output(format!(
-            "No new files were found in {}. Check the output above.",
+            "No new files were found in {}. {how} Check the output above.",
             dir.display()
         )));
         return;
@@ -418,12 +480,16 @@ fn report_new_files(dir: &Path, before: &Snapshot, tx: &Sender<Msg>) {
     }
 }
 
-fn pump_thread<R: Read + Send + 'static>(reader: R, tx: Sender<Msg>) -> JoinHandle<()> {
-    thread::spawn(move || pump(reader, &tx))
+fn pump_thread<R: Read + Send + 'static>(
+    reader: R,
+    tx: Sender<Msg>,
+    prefix: &'static str,
+) -> JoinHandle<()> {
+    thread::spawn(move || pump(reader, &tx, prefix))
 }
 
 /// Splits output into lines on \n, \r or \r\n, as Java's readLine does.
-fn pump<R: Read>(reader: R, tx: &Sender<Msg>) {
+fn pump<R: Read>(reader: R, tx: &Sender<Msg>, prefix: &str) {
     let mut line: Vec<u8> = Vec::new();
     let mut after_cr = false;
     for byte in BufReader::new(reader).bytes() {
@@ -432,7 +498,10 @@ fn pump<R: Read>(reader: R, tx: &Sender<Msg>) {
             b'\n' if after_cr => after_cr = false,
             b'\r' | b'\n' => {
                 after_cr = b == b'\r';
-                let _ = tx.send(Msg::Output(String::from_utf8_lossy(&line).into_owned()));
+                let _ = tx.send(Msg::Output(format!(
+                    "{prefix}{}",
+                    String::from_utf8_lossy(&line)
+                )));
                 line.clear();
             }
             _ => {
@@ -442,7 +511,10 @@ fn pump<R: Read>(reader: R, tx: &Sender<Msg>) {
         }
     }
     if !line.is_empty() {
-        let _ = tx.send(Msg::Output(String::from_utf8_lossy(&line).into_owned()));
+        let _ = tx.send(Msg::Output(format!(
+            "{prefix}{}",
+            String::from_utf8_lossy(&line)
+        )));
     }
 }
 
@@ -512,6 +584,13 @@ mod tests {
     }
 
     #[test]
+    fn percent_wins_over_count_in_a_mixed_line() {
+        let p = parse_progress("Processing 10 of 100, 45%").expect("progress");
+        assert!((p - 0.45).abs() < 1e-4);
+        assert!(parse_progress("Completed with 3 errors").is_none());
+    }
+
+    #[test]
     fn progress_is_read_from_count_and_percent() {
         let close = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-4);
         assert!(close(parse_progress("Processing 1 of 4"), 0.25));
@@ -535,7 +614,8 @@ mod tests {
 
     #[test]
     fn snapshot_lists_files_in_subfolders() {
-        let dir = std::env::temp_dir().join(format!("iso2dsd-test-snapshot-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("iso2dsd-test-snapshot-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("top.dsf"), b"ab").unwrap();
@@ -662,4 +742,3 @@ mod fake_converter {
         assert!(lines.iter().any(|l| l.starts_with("Stopped.")), "{lines:?}");
     }
 }
-
