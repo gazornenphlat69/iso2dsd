@@ -41,6 +41,8 @@ struct Settings {
     octets: [String; 4],
     port: String,
     last_dir: Option<PathBuf>,
+    /// Where converted files go. None means next to each ISO.
+    output_dir: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -51,6 +53,7 @@ impl Default for Settings {
             octets: std::array::from_fn(|_| "0".to_string()),
             port: "2002".to_string(),
             last_dir: None,
+            output_dir: None,
         }
     }
 }
@@ -60,6 +63,8 @@ struct App {
     files: Vec<PathBuf>,
     log: Log,
     rx: Option<Receiver<Msg>>,
+    /// The converter version, once the background check has answered.
+    version_rx: Option<Receiver<String>>,
     help: Option<String>,
     notice: Option<(String, String)>,
     converter_found: bool,
@@ -80,7 +85,19 @@ impl App {
             .storage
             .and_then(|st| eframe::get_value(st, "settings"))
             .unwrap_or_default();
+        // Ask the converter for its version once, in the background, for the log.
+        let version_rx = converter_present().then(|| {
+            let (tx, rx) = channel();
+            let dir = app_dir();
+            thread::spawn(move || {
+                if let Some(line) = convert::converter_version(&dir) {
+                    let _ = tx.send(line);
+                }
+            });
+            rx
+        });
         Self {
+            version_rx,
             s,
             files: Vec::new(),
             log: Log::default(),
@@ -130,11 +147,16 @@ impl App {
                     ));
                     return;
                 }
-                // Each file's output goes next to the file itself.
+                // Output goes to the chosen folder, or next to each file.
                 self.files
                     .iter()
                     .map(|f| Job {
-                        work_dir: f.parent().map(Path::to_path_buf).unwrap_or_else(app_dir),
+                        work_dir: self
+                            .s
+                            .output_dir
+                            .clone()
+                            .or_else(|| f.parent().map(Path::to_path_buf))
+                            .unwrap_or_else(app_dir),
                         args: build_args(&opts, f.as_os_str()),
                         source: f
                             .file_name()
@@ -157,11 +179,11 @@ impl App {
             }
         };
         if self.s.input_mode == InputMode::Files {
-            if let Some(message) = space_shortfall(&self.files) {
+            if let Some(message) = space_shortfall(&self.files, self.s.output_dir.as_deref()) {
                 self.notice = Some(("Not enough free space".into(), message));
                 return;
             }
-            let existing = existing_outputs(&self.files);
+            let existing = existing_outputs(&self.files, self.s.output_dir.as_deref());
             if !existing.is_empty() {
                 self.pending = Some((jobs, existing));
                 return;
@@ -185,6 +207,21 @@ impl App {
         let dir = app_dir();
         thread::spawn(move || convert::run_help(dir, tx));
         self.rx = Some(rx);
+    }
+
+    fn poll_version(&mut self) {
+        let result = match &self.version_rx {
+            None => return,
+            Some(rx) => rx.try_recv(),
+        };
+        match result {
+            Ok(line) => {
+                self.log.push(&format!("Converter: {line}"));
+                self.version_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.version_rx = None,
+        }
     }
 
     fn poll_worker(&mut self) {
@@ -390,6 +427,31 @@ impl App {
                 self.files.clear();
             }
             ui.label(RichText::new(format!("{} selected", self.files.len())).color(MUTED));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Output:");
+            let shown = match &self.s.output_dir {
+                Some(dir) => dir.display().to_string(),
+                None => "next to each ISO".to_string(),
+            };
+            ui.label(RichText::new(shown).color(MUTED));
+            if ui
+                .add_enabled(!self.busy(), egui::Button::new("Choose..."))
+                .clicked()
+            {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.s.output_dir = Some(dir);
+                }
+            }
+            if ui
+                .add_enabled(
+                    !self.busy() && self.s.output_dir.is_some(),
+                    egui::Button::new("Use ISO folder"),
+                )
+                .clicked()
+            {
+                self.s.output_dir = None;
+            }
         });
         ui.add_space(6.0);
         if self.files.is_empty() {
@@ -634,6 +696,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_version();
         self.poll_worker();
         // The converter may have been dropped next to the program while the
         // window was in the background; re-check when focus comes back.
@@ -809,10 +872,13 @@ fn server_address_error(octets: &[String; 4], port: &str) -> Option<String> {
 
 /// Checks that each output folder has room for the ISO files written into it.
 /// The output is about the same size as the input, so the ISO sizes are the estimate.
-fn space_shortfall(files: &[PathBuf]) -> Option<String> {
+fn space_shortfall(files: &[PathBuf], out: Option<&Path>) -> Option<String> {
     let mut needed: Vec<(PathBuf, u64)> = Vec::new();
     for f in files {
-        let dir = f.parent().map(Path::to_path_buf).unwrap_or_else(app_dir);
+        let dir = out
+            .map(Path::to_path_buf)
+            .or_else(|| f.parent().map(Path::to_path_buf))
+            .unwrap_or_else(app_dir);
         let size = fs::metadata(f).map(|m| m.len()).unwrap_or(0);
         match needed.iter_mut().find(|(d, _)| *d == dir) {
             Some((_, total)) => *total += size,
@@ -851,17 +917,17 @@ fn gigabytes(bytes: u64) -> String {
 /// start with an ISO's name. The converter's output names are not known for
 /// certain, so this is a conservative check. Names are paths relative to the
 /// output folder, so a match in a subfolder is told apart from a top-level one.
-fn existing_outputs(files: &[PathBuf]) -> Vec<String> {
+fn existing_outputs(files: &[PathBuf], out: Option<&Path>) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for f in files {
-        let (Some(dir), Some(stem)) = (f.parent(), f.file_stem()) else {
+        let (Some(parent), Some(stem)) = (f.parent(), f.file_stem()) else {
             continue;
         };
         let stem = stem.to_string_lossy().into_owned();
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
+        let dir = match out {
+            Some(dir) => dir,
+            None if parent.as_os_str().is_empty() => Path::new("."),
+            None => parent,
         };
         collect_existing(dir, dir, &stem, &mut found);
     }
@@ -996,7 +1062,7 @@ mod tests {
         fs::write(&iso, []).unwrap();
         fs::write(dir.join("sub").join("disc-track1.dsf"), []).unwrap();
         fs::write(dir.join("unrelated.txt"), []).unwrap();
-        let found = existing_outputs(std::slice::from_ref(&iso));
+        let found = existing_outputs(std::slice::from_ref(&iso), None);
         let expected = Path::new("sub")
             .join("disc-track1.dsf")
             .to_string_lossy()

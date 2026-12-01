@@ -62,8 +62,9 @@ PNG, and exits.
 The log shows each file as it starts, a progress bar for the current file when
 the converter reports progress, and the files it wrote with their sizes.
 
-Output is written **next to each source ISO**. Server input writes to the
-program's folder.
+Output is written **next to each source ISO**, unless you choose an output
+folder with **Choose...** (**Use ISO folder** goes back to the default). Server
+input writes to the program's folder.
 
 Before converting, the app checks two things:
 - **Free space:** each output folder must have room for the ISO files going into
@@ -72,7 +73,11 @@ Before converting, the app checks two things:
   starts with an ISO's name, the app asks before continuing. The converter's
   exact output names are not known, so this check is conservative.
 
-Settings (options, last folder, server address) are remembered between runs.
+Settings (options, last folder, output folder, server address) are remembered
+between runs. **Reset settings** puts them back to the defaults.
+
+When a run ends, the log shows a summary line, such as "Summary: 18 converted,
+1 failed, 1 skipped." The log can be saved with **Save**.
 
 ## Behaviour notes
 
