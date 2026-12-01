@@ -912,19 +912,21 @@ fn is_converter_output(p: &Path) -> bool {
     })
 }
 
-/// True when the converter is next to the program and can be run. On Unix the
-/// file must also have an execute bit set.
+/// True when the converter is next to the program and can be run.
 fn converter_present() -> bool {
     let path = app_dir().join(program_name());
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
+    path.is_file() && is_executable(&path)
+}
+
+/// On Unix the file needs an execute bit. Windows has no such bit, so any file counts.
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
     true
 }
 
