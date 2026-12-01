@@ -281,6 +281,7 @@ fn parse_progress(text: &str) -> Option<f32> {
 /// Runs the converter once per job, one after another, then reports Done.
 pub fn run_jobs(program_dir: PathBuf, jobs: Vec<Job>, stop: Stop, tx: Sender<Msg>) {
     let total = jobs.len();
+    let (mut converted, mut failed) = (0usize, 0usize);
     for (i, job) in jobs.iter().enumerate() {
         if stop.is_set() {
             break;
@@ -290,12 +291,18 @@ pub fn run_jobs(program_dir: PathBuf, jobs: Vec<Job>, stop: Stop, tx: Sender<Msg
             total,
             name: job.source.clone(),
         });
-        if let Err(e) = run_one(&program_dir, job, &stop, &tx) {
-            let name = program_name().trim_start_matches("./");
-            let _ = tx.send(Msg::Output(format!(
-                "Could not start the converter ({e}). Put {name} in the same folder as this program."
-            )));
-            break;
+        match run_one(&program_dir, job, &stop, &tx) {
+            Ok(Outcome::Converted) => converted += 1,
+            Ok(Outcome::Failed) => failed += 1,
+            Ok(Outcome::Stopped) => break,
+            Err(e) => {
+                // Keep going: one file that cannot start should not stop the rest.
+                failed += 1;
+                let name = program_name().trim_start_matches("./");
+                let _ = tx.send(Msg::Output(format!(
+                    "Could not start the converter ({e}). Put {name} in the same folder as this program."
+                )));
+            }
         }
     }
     if stop.is_set() {
@@ -303,7 +310,30 @@ pub fn run_jobs(program_dir: PathBuf, jobs: Vec<Job>, stop: Stop, tx: Sender<Msg
             "Stopped. Files already written are kept.".into(),
         ));
     }
+    if total > 0 {
+        let skipped = total - converted - failed;
+        let _ = tx.send(Msg::Output(format!(
+            "Summary: {converted} converted, {failed} failed, {skipped} skipped."
+        )));
+    }
     let _ = tx.send(Msg::Done);
+}
+
+/// How one file's conversion ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Converted,
+    Failed,
+    Stopped,
+}
+
+/// The converter's first line of help text, which names its version.
+pub fn converter_version(dir: &Path) -> Option<String> {
+    help_text(dir)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
 }
 
 /// How long the converter gets to print its help text before it is stopped.
@@ -363,7 +393,7 @@ fn read_all<R: Read>(mut reader: R) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn run_one(program_dir: &Path, job: &Job, stop: &Stop, tx: &Sender<Msg>) -> io::Result<()> {
+fn run_one(program_dir: &Path, job: &Job, stop: &Stop, tx: &Sender<Msg>) -> io::Result<Outcome> {
     let before = snapshot(&job.work_dir);
     let mut cmd = Command::new(program_dir.join(program_name()));
     cmd.args(&job.args)
@@ -393,8 +423,14 @@ fn run_one(program_dir: &Path, job: &Job, stop: &Stop, tx: &Sender<Msg>) -> io::
             let _ = tx.send(Msg::Output(format!("The converter stopped with {s}")));
         }
     }
-    report_new_files(&job.work_dir, &before, status, tx);
-    Ok(())
+    let written = report_new_files(&job.work_dir, &before, status, tx);
+    Ok(if stop.is_set() {
+        Outcome::Stopped
+    } else if status.is_some_and(|s| s.success()) && written > 0 {
+        Outcome::Converted
+    } else {
+        Outcome::Failed
+    })
 }
 
 /// Waits for the converter to exit, polling so that Stop can end it.
@@ -454,7 +490,12 @@ fn collect_files(dir: &Path, root: &Path, files: &mut Snapshot) {
 
 /// Lists files that were added or changed in `dir` while the job ran,
 /// including files in subfolders.
-fn report_new_files(dir: &Path, before: &Snapshot, status: Option<ExitStatus>, tx: &Sender<Msg>) {
+fn report_new_files(
+    dir: &Path,
+    before: &Snapshot,
+    status: Option<ExitStatus>,
+    tx: &Sender<Msg>,
+) -> usize {
     let after = snapshot(dir);
     let written: Vec<(String, u64)> = after
         .iter()
@@ -470,14 +511,16 @@ fn report_new_files(dir: &Path, before: &Snapshot, status: Option<ExitStatus>, t
             "No new files were found in {}. {how} Check the output above.",
             dir.display()
         )));
-        return;
+        return 0;
     }
+    let count = written.len();
     for (name, len) in written {
         let _ = tx.send(Msg::Output(format!(
             "Wrote {name} ({:.1} MB)",
             len as f64 / 1_048_576.0
         )));
     }
+    count
 }
 
 fn pump_thread<R: Read + Send + 'static>(
@@ -690,6 +733,28 @@ mod fake_converter {
             }
         }
         (lines, done)
+    }
+
+    #[test]
+    fn summary_counts_converted_and_failed_files() {
+        let program = scratch("summary-program");
+        fake_program(
+            &program,
+            "if [ -e skip ]; then echo 'boom' >&2; exit 1; fi; echo data > out.dsf",
+        );
+        let bad = scratch("summary-bad");
+        fs::write(bad.join("skip"), "").unwrap();
+        let good = scratch("summary-good");
+        let (tx, rx) = channel();
+        run_jobs(program, vec![job(&bad), job(&good)], Stop::default(), tx);
+        let (lines, done) = drain(rx);
+        assert!(done);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "Summary: 1 converted, 1 failed, 0 skipped."),
+            "{lines:?}"
+        );
     }
 
     #[test]
